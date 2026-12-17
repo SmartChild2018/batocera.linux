@@ -1,0 +1,7 @@
+images:
+  - name:   leez-p710
+    family: rk3399
+    hardwares:
+      - name:   Leez SBC P710
+        vendor: Lenovo
+        type:   sbc
