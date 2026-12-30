@@ -1,0 +1,218 @@
+diff --git a/drivers/gpu/drm/bridge/analogix/analogix_dp_core.c b/drivers/gpu/drm/bridge/analogix/analogix_dp_core.c
+--- a/drivers/gpu/drm/bridge/analogix/analogix_dp_core.c
++++ b/drivers/gpu/drm/bridge/analogix/analogix_dp_core.c
+@@ -13,10 +13,12 @@
+ #include <linux/interrupt.h>
+ #include <linux/io.h>
+ #include <linux/iopoll.h>
++#include <linux/jiffies.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/phy/phy.h>
+ #include <linux/platform_device.h>
++#include <linux/workqueue.h>
+ 
+ #include <drm/bridge/analogix_dp.h>
+ #include <drm/drm_atomic.h>
+@@ -1105,6 +1107,46 @@
+ 	return ret;
+ }
+ 
++static int analogix_dp_iot_aux_power_on(struct analogix_dp_device *dp)
++{
++	int ret;
++
++	if (dp->plat_data->power_on_start) {
++		ret = dp->plat_data->power_on_start(dp->plat_data);
++		if (ret)
++			return ret;
++	}
++
++	if (dp->phy) {
++		ret = phy_power_on(dp->phy);
++		if (ret)
++			goto err_power_off;
++	}
++
++	ret = analogix_dp_init_dp(dp);
++	if (ret)
++		goto err_phy_off;
++
++	return 0;
++
++err_phy_off:
++	if (dp->phy)
++		phy_power_off(dp->phy);
++err_power_off:
++	if (dp->plat_data->power_off)
++		dp->plat_data->power_off(dp->plat_data);
++	return ret;
++}
++
++static void analogix_dp_iot_aux_power_off(struct analogix_dp_device *dp)
++{
++	analogix_dp_set_analog_power_down(dp, POWER_ALL, true);
++	if (dp->phy)
++		phy_power_off(dp->phy);
++	if (dp->plat_data->power_off)
++		dp->plat_data->power_off(dp->plat_data);
++}
++
+ static int analogix_dp_get_modes(struct drm_connector *connector)
+ {
+ 	struct analogix_dp_device *dp = to_dp(connector);
+@@ -1114,18 +1162,48 @@
+ 	if (dp->plat_data->panel) {
+ 		num_modes += drm_panel_get_modes(dp->plat_data->panel, connector);
+ 	} else {
++		bool iot_aux_powered = false;
++		bool iot_aux_ready;
++		int iot_retry;
++
+ 		ret = analogix_dp_prepare_panel(dp, true, false);
+ 		if (ret) {
+ 			DRM_ERROR("Failed to prepare panel (%d)\n", ret);
+ 			return 0;
+ 		}
+ 
+-		edid = drm_get_edid(connector, &dp->aux.ddc);
++		iot_aux_ready = (dp->dpms_mode == DRM_MODE_DPMS_ON);
++		if (!iot_aux_ready) {
++			ret = analogix_dp_iot_aux_power_on(dp);
++			if (ret) {
++				DRM_DEBUG_KMS("IoT: aux power for EDID failed: %d\n",
++					      ret);
++			} else {
++				iot_aux_powered = true;
++				iot_aux_ready = true;
++			}
++		}
++
++		for (iot_retry = 0; iot_retry < 3; iot_retry++) {
++			edid = drm_get_edid(connector, &dp->aux.ddc);
++			if (edid || !iot_aux_ready)
++				break;
++			usleep_range(50000, 50001);
++		}
++
++		if (iot_aux_powered)
++			analogix_dp_iot_aux_power_off(dp);
++
+ 		if (edid) {
+ 			drm_connector_update_edid_property(&dp->connector,
+ 							   edid);
+ 			num_modes += drm_add_edid_modes(&dp->connector, edid);
+ 			kfree(edid);
++		} else if (!num_modes &&
++			   of_property_read_bool(dp->dev->of_node,
++						 "iot,noedid-1080p")) {
++			num_modes += drm_add_modes_noedid(connector,
++							  1920, 1080);
+ 		}
+ 
+ 		ret = analogix_dp_prepare_panel(dp, false, false);
+@@ -1235,7 +1322,11 @@
+ 
+ 	if (!dp->plat_data->skip_connector) {
+ 		connector = &dp->connector;
+-		connector->polled = DRM_CONNECTOR_POLL_HPD;
++		if (dp->force_hpd)
++			connector->polled = DRM_CONNECTOR_POLL_HPD;
++		else
++			connector->polled = DRM_CONNECTOR_POLL_CONNECT |
++					    DRM_CONNECTOR_POLL_DISCONNECT;
+ 
+ 		ret = drm_connector_init(dp->drm_dev, connector,
+ 					 &analogix_dp_connector_funcs,
+@@ -1384,6 +1480,16 @@
+ 	return ret;
+ }
+ 
++static void analogix_dp_iot_reprobe_work(struct work_struct *work)
++{
++	struct analogix_dp_device *dp =
++		container_of(work, struct analogix_dp_device,
++			     iot_reprobe_work.work);
++
++	if (dp->drm_dev)
++		drm_kms_helper_hotplug_event(dp->drm_dev);
++}
++
+ static void
+ analogix_dp_bridge_atomic_enable(struct drm_bridge *bridge,
+ 				 struct drm_bridge_state *old_bridge_state)
+@@ -1414,6 +1524,8 @@
+ 	while (timeout_loop < MAX_PLL_LOCK_LOOP) {
+ 		if (analogix_dp_set_bridge(dp) == 0) {
+ 			dp->dpms_mode = DRM_MODE_DPMS_ON;
++			schedule_delayed_work(&dp->iot_reprobe_work,
++					      msecs_to_jiffies(300));
+ 			return;
+ 		}
+ 		dev_err(dp->dev, "failed to set bridge, retry: %d\n",
+@@ -1805,6 +1917,8 @@
+ {
+ 	int ret;
+ 
++	INIT_DELAYED_WORK(&dp->iot_reprobe_work, analogix_dp_iot_reprobe_work);
++
+ 	dp->drm_dev = drm_dev;
+ 	dp->encoder = dp->plat_data->encoder;
+ 
+@@ -1840,6 +1954,7 @@
+ 
+ void analogix_dp_unbind(struct analogix_dp_device *dp)
+ {
++	cancel_delayed_work_sync(&dp->iot_reprobe_work);
+ 	analogix_dp_bridge_disable(dp->bridge);
+ 	dp->connector.funcs->destroy(&dp->connector);
+ 
+diff --git a/drivers/gpu/drm/bridge/analogix/analogix_dp_core.h b/drivers/gpu/drm/bridge/analogix/analogix_dp_core.h
+--- a/drivers/gpu/drm/bridge/analogix/analogix_dp_core.h
++++ b/drivers/gpu/drm/bridge/analogix/analogix_dp_core.h
+@@ -9,6 +9,8 @@
+ #ifndef _ANALOGIX_DP_CORE_H
+ #define _ANALOGIX_DP_CORE_H
+ 
++#include <linux/workqueue.h>
++
+ #include <drm/display/drm_dp_helper.h>
+ #include <drm/drm_crtc.h>
+ 
+@@ -173,6 +175,7 @@
+ 	bool                    force_hpd;
+ 	bool			fast_train_enable;
+ 	bool			psr_supported;
++	struct delayed_work	iot_reprobe_work;
+ 
+ 	struct mutex		panel_lock;
+ 	bool			panel_is_modeset;
+diff --git a/drivers/gpu/drm/bridge/synopsys/dw-hdmi.c b/drivers/gpu/drm/bridge/synopsys/dw-hdmi.c
+--- a/drivers/gpu/drm/bridge/synopsys/dw-hdmi.c
++++ b/drivers/gpu/drm/bridge/synopsys/dw-hdmi.c
+@@ -2572,7 +2572,12 @@
+ 		connector->ycbcr_420_allowed = false;
+ 
+ 	connector->interlace_allowed = 1;
+-	connector->polled = DRM_CONNECTOR_POLL_HPD;
++	if (of_property_read_bool(hdmi->dev->of_node, "iot,hpd-poll"))
++		connector->polled = DRM_CONNECTOR_POLL_HPD |
++				    DRM_CONNECTOR_POLL_CONNECT |
++				    DRM_CONNECTOR_POLL_DISCONNECT;
++	else
++		connector->polled = DRM_CONNECTOR_POLL_HPD;
+ 
+ 	drm_connector_helper_add(connector, &dw_hdmi_connector_helper_funcs);
+ 
+diff --git a/drivers/gpu/drm/rockchip/analogix_dp-rockchip.c b/drivers/gpu/drm/rockchip/analogix_dp-rockchip.c
+--- a/drivers/gpu/drm/rockchip/analogix_dp-rockchip.c
++++ b/drivers/gpu/drm/rockchip/analogix_dp-rockchip.c
+@@ -383,7 +383,7 @@
+ 		return -ENODEV;
+ 
+ 	ret = drm_of_find_panel_or_bridge(dev->of_node, 1, 0, &panel, NULL);
+-	if (ret < 0)
++	if (ret && ret != -ENODEV)
+ 		return ret;
+ 
+ 	dp = devm_kzalloc(dev, sizeof(*dp), GFP_KERNEL);

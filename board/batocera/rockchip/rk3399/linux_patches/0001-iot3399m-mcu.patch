@@ -1,0 +1,220 @@
+diff --git a/drivers/misc/iot3399m-mcu.c b/drivers/misc/iot3399m-mcu.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/misc/iot3399m-mcu.c
+@@ -0,0 +1,191 @@
++// SPDX-License-Identifier: GPL-2.0
++#include <linux/delay.h>
++#include <linux/i2c.h>
++#include <linux/minmax.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/reboot.h>
++#include <linux/workqueue.h>
++
++#define MCU_REG_DOG	0x32
++#define MCU_REG_FEED	0x33
++#define MCU_REG_CONFIRM	0x51
++
++#define MCU_DOG_ON	0x01
++#define MCU_DOG_OFF	0x00
++#define MCU_FEED_VAL	0xAB
++#define MCU_CONFIRM_VAL	0x33
++#define MCU_POWEROFF_VAL	0x55
++
++#define FEED_MS	15000
++#define RENEW_MS	120000
++#define REARM_MS	300000
++
++struct iot_mcu {
++	struct i2c_client *client;
++	struct mutex lock;
++	struct delayed_work feed_work;
++	struct notifier_block reboot_nb;
++	unsigned long last_renew;
++	unsigned long last_rearm;
++	bool stopped;
++	bool poweroff_done;
++};
++
++static const u8 mcu_init_seq[][2] = {
++	{ MCU_REG_DOG, MCU_DOG_ON },
++	{ 0x2B, 0x28 },
++	{ 0x2C, 0xF5 },
++	{ 0x2D, 0x14 },
++	{ 0x2E, 0x7A },
++	{ 0x2F, 0x01 },
++	{ MCU_REG_CONFIRM, MCU_CONFIRM_VAL },
++};
++
++static int mcu_write(struct iot_mcu *m, u8 reg, u8 val)
++{
++	int ret = i2c_smbus_write_byte_data(m->client, reg, val);
++
++	if (ret)
++		dev_warn(&m->client->dev, "i2c write %#x=%#x failed: %d\n",
++			 reg, val, ret);
++	return ret;
++}
++
++static int mcu_send_init(struct iot_mcu *m)
++{
++	int i, ret;
++
++	for (i = 0; i < ARRAY_SIZE(mcu_init_seq); i++) {
++		ret = mcu_write(m, mcu_init_seq[i][0], mcu_init_seq[i][1]);
++		if (ret)
++			return ret;
++		usleep_range(20000, 30000);
++	}
++	return 0;
++}
++
++static void mcu_feed_work(struct work_struct *work)
++{
++	struct iot_mcu *m = container_of(to_delayed_work(work),
++					 struct iot_mcu, feed_work);
++	unsigned long now = jiffies;
++
++	mutex_lock(&m->lock);
++	if (!m->stopped) {
++		mcu_write(m, MCU_REG_FEED, MCU_FEED_VAL);
++		if (time_after(now, m->last_renew + msecs_to_jiffies(RENEW_MS))) {
++			mcu_write(m, MCU_REG_CONFIRM, MCU_CONFIRM_VAL);
++			m->last_renew = now;
++		}
++		if (time_after(now, m->last_rearm + msecs_to_jiffies(REARM_MS))) {
++			mcu_write(m, MCU_REG_DOG, MCU_DOG_ON);
++			m->last_rearm = now;
++		}
++	}
++	mutex_unlock(&m->lock);
++
++	if (!m->stopped)
++		queue_delayed_work(system_wq, &m->feed_work,
++				   msecs_to_jiffies(FEED_MS));
++}
++
++static void mcu_do_poweroff(struct iot_mcu *m)
++{
++	mutex_lock(&m->lock);
++	if (m->poweroff_done) {
++		mutex_unlock(&m->lock);
++		return;
++	}
++	m->stopped = true;
++	m->poweroff_done = true;
++	mcu_write(m, MCU_REG_DOG, MCU_DOG_OFF);
++	msleep(200);
++	mcu_write(m, MCU_REG_CONFIRM, MCU_POWEROFF_VAL);
++	mutex_unlock(&m->lock);
++}
++
++static int mcu_reboot_notify(struct notifier_block *nb, unsigned long event,
++			     void *data)
++{
++	struct iot_mcu *m = container_of(nb, struct iot_mcu, reboot_nb);
++
++	if (event == SYS_RESTART) {
++		mutex_lock(&m->lock);
++		if (!m->stopped) {
++			mcu_write(m, MCU_REG_CONFIRM, MCU_CONFIRM_VAL);
++			mcu_write(m, MCU_REG_FEED, MCU_FEED_VAL);
++		}
++		mutex_unlock(&m->lock);
++		return NOTIFY_DONE;
++	}
++
++	if (event == SYS_POWER_OFF || event == SYS_HALT)
++		mcu_do_poweroff(m);
++	return NOTIFY_DONE;
++}
++
++static int iot_mcu_probe(struct i2c_client *client)
++{
++	struct iot_mcu *m;
++	int ret;
++
++	if (!i2c_check_functionality(client->adapter, I2C_FUNC_SMBUS_BYTE_DATA))
++		return dev_err_probe(&client->dev, -EOPNOTSUPP,
++				     "SMBUS_BYTE_DATA unsupported\n");
++
++	m = devm_kzalloc(&client->dev, sizeof(*m), GFP_KERNEL);
++	if (!m)
++		return -ENOMEM;
++
++	m->client = client;
++	mutex_init(&m->lock);
++	INIT_DELAYED_WORK(&m->feed_work, mcu_feed_work);
++	dev_set_drvdata(&client->dev, m);
++
++	mcu_send_init(m);
++	m->last_renew = jiffies;
++	m->last_rearm = jiffies;
++	queue_delayed_work(system_wq, &m->feed_work, msecs_to_jiffies(FEED_MS));
++
++	m->reboot_nb.notifier_call = mcu_reboot_notify;
++	ret = register_reboot_notifier(&m->reboot_nb);
++	if (ret) {
++		cancel_delayed_work_sync(&m->feed_work);
++		return ret;
++	}
++
++	dev_info(&client->dev, "STM8 keepalive + shutdown sequence enabled\n");
++	return 0;
++}
++
++static void iot_mcu_remove(struct i2c_client *client)
++{
++	struct iot_mcu *m = dev_get_drvdata(&client->dev);
++
++	unregister_reboot_notifier(&m->reboot_nb);
++	mutex_lock(&m->lock);
++	m->stopped = true;
++	mutex_unlock(&m->lock);
++	cancel_delayed_work_sync(&m->feed_work);
++}
++
++static const struct of_device_id iot_mcu_of_match[] = {
++	{ .compatible = "iot,iot3399m-mcu" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, iot_mcu_of_match);
++
++static struct i2c_driver iot_mcu_driver = {
++	.driver = {
++		.name = "iot3399m-mcu",
++		.of_match_table = iot_mcu_of_match,
++	},
++	.probe = iot_mcu_probe,
++	.remove = iot_mcu_remove,
++};
++module_i2c_driver(iot_mcu_driver);
++
++MODULE_LICENSE("GPL");
++MODULE_DESCRIPTION("IoT-3399M STM8 keepalive and shutdown sequence");
+diff --git a/drivers/misc/Makefile b/drivers/misc/Makefile
+--- a/drivers/misc/Makefile
++++ b/drivers/misc/Makefile
+@@ -66,4 +66,5 @@
+ obj-$(CONFIG_TMR_MANAGER)      += xilinx_tmr_manager.o
+ obj-$(CONFIG_TMR_INJECT)	+= xilinx_tmr_inject.o
+ obj-$(CONFIG_TPS6594_ESM)	+= tps6594-esm.o
++obj-$(CONFIG_IOT3399M_MCU)	+= iot3399m-mcu.o
+ obj-$(CONFIG_TPS6594_PFSM)	+= tps6594-pfsm.o
+diff --git a/drivers/misc/Kconfig b/drivers/misc/Kconfig
+--- a/drivers/misc/Kconfig
++++ b/drivers/misc/Kconfig
+@@ -579,4 +579,11 @@
+ source "drivers/misc/uacce/Kconfig"
+ source "drivers/misc/pvpanic/Kconfig"
+ source "drivers/misc/mchp_pci1xxxx/Kconfig"
++config IOT3399M_MCU
++	tristate "IoT-3399M STM8 keepalive / shutdown"
++	depends on I2C
++	help
++	  Write-only STM8 supervisor on i2c4@0x62: periodic feed/renew/rearm and
++	  the two-step shutdown sequence (0x32=0x00, 0x51=0x55) on poweroff.
++
+ endmenu

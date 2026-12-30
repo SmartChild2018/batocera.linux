@@ -1,0 +1,85 @@
+diff --git a/drivers/media/rc/keymaps/Makefile b/drivers/media/rc/keymaps/Makefile
+--- a/drivers/media/rc/keymaps/Makefile
++++ b/drivers/media/rc/keymaps/Makefile
+@@ -63,6 +63,7 @@
+ 			rc-imon-pad.o \
+ 			rc-imon-rsc.o \
+ 			rc-iodata-bctv7e.o \
++			rc-iot-3399m.o \
+ 			rc-it913x-v1.o \
+ 			rc-it913x-v2.o \
+ 			rc-kaiomy.o \
+diff --git a/drivers/media/rc/keymaps/rc-iot-3399m.c b/drivers/media/rc/keymaps/rc-iot-3399m.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/media/rc/keymaps/rc-iot-3399m.c
+@@ -0,0 +1,69 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include <media/rc-map.h>
++#include <linux/module.h>
++
++static struct rc_map_table iot_3399m[] = {
++	{ 0x000f, KEY_POWER },
++
++	{ 0x0010, KEY_LEFTMETA },
++	{ 0x0011, KEY_PAGEUP },
++	{ 0x0012, KEY_PAGEDOWN },
++	{ 0x0013, KEY_ZOOMIN },
++	{ 0x0014, KEY_DOT },
++	{ 0x001c, KEY_DELETE },
++	{ 0x0015, KEY_7 },
++	{ 0x0016, KEY_4 },
++	{ 0x0017, KEY_1 },
++	{ 0x0018, KEY_0 },
++	{ 0x0019, KEY_8 },
++	{ 0x001a, KEY_5 },
++	{ 0x001b, KEY_2 },
++	{ 0x001d, KEY_9 },
++	{ 0x001e, KEY_6 },
++	{ 0x001f, KEY_3 },
++
++	{ 0x004d, KEY_UP },
++	{ 0x005a, KEY_DOWN },
++	{ 0x0057, KEY_LEFT },
++	{ 0x005f, KEY_RIGHT },
++	{ 0x005b, KEY_ENTER },
++
++	{ 0x0052, KEY_ALL_APPLICATIONS },
++	{ 0x0053, KEY_ESC },
++	{ 0x0050, KEY_ZOOMOUT },
++	{ 0x0056, KEY_TAB },
++	{ 0x005e, KEY_MENU },
++
++	{ 0x005c, KEY_VOLUMEUP },
++	{ 0x0054, KEY_VOLUMEDOWN },
++	{ 0x0058, KEY_MUTE },
++
++	{ 0x0055, KEY_PLAY },
++	{ 0x0059, KEY_PAUSE },
++};
++
++static struct rc_map_list iot_3399m_map = {
++	.map = {
++		.scan     = iot_3399m,
++		.size     = ARRAY_SIZE(iot_3399m),
++		.rc_proto = RC_PROTO_NEC,
++		.name     = "rc-iot-3399m",
++	}
++};
++
++static int __init init_rc_map_iot_3399m(void)
++{
++	return rc_map_register(&iot_3399m_map);
++}
++
++static void __exit exit_rc_map_iot_3399m(void)
++{
++	rc_map_unregister(&iot_3399m_map);
++}
++
++module_init(init_rc_map_iot_3399m)
++module_exit(exit_rc_map_iot_3399m)
++
++MODULE_LICENSE("GPL");
++MODULE_DESCRIPTION("IoT-3399M factory IR remote (NEC, addr 0x00)");

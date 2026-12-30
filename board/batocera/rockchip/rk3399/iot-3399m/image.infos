@@ -1,0 +1,7 @@
+images:
+  - name:   iot-3399m
+    family: rk3399
+    hardwares:
+      - name:   IoT-3399M V3.1
+        vendor: ShiMeta
+        type:   sbc
